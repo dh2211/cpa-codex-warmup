@@ -1,0 +1,6 @@
+bin/
+bin-v2/
+*.so
+*.dylib
+*.dll
+*.h
