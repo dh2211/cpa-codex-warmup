@@ -40,7 +40,7 @@ func pluginRegistration(hostSchemaVersion uint32) registration {
 			Name:             pluginID,
 			Version:          pluginVersion,
 			Author:           "dh",
-			GitHubRepository: "https://github.com/dh/cpa-codex-warmup",
+			GitHubRepository: "https://github.com/dh2211/cpa-codex-warmup",
 			ConfigFields:     configFields(),
 		},
 		Capabilities: registrationCapabilities{ManagementAPI: true},

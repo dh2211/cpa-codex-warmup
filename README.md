@@ -106,4 +106,4 @@ Management routes use CLIProxyAPI's existing management authentication (`Authori
 
 - ID: `codex-warmup`
 - Version: `0.1.0`
-- Repository: `https://github.com/dh/cpa-codex-warmup`
+- Repository: `https://github.com/dh2211/cpa-codex-warmup`
