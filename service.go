@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -25,6 +26,11 @@ var (
 	errAuthParked      = errors.New("codex auth warmup is parked")
 )
 
+type pendingStateUpdate struct {
+	description string
+	apply       func(*stateFile) error
+}
+
 type warmupService struct {
 	transport hostTransport
 	cfg       Config
@@ -38,9 +44,11 @@ type warmupService struct {
 	wakeCh             chan struct{}
 	doneCh             chan struct{}
 	inFlight           map[string]struct{}
+	pendingState       map[string]pendingStateUpdate
 	wg                 sync.WaitGroup
 	lastReconcileAt    time.Time
 	lastReconcileError string
+	lastStateError     string
 }
 
 func newWarmupService(transport hostTransport, cfg Config, store *stateStore, now func() time.Time) *warmupService {
@@ -48,13 +56,14 @@ func newWarmupService(transport hostTransport, cfg Config, store *stateStore, no
 		now = time.Now
 	}
 	return &warmupService{
-		transport: transport,
-		cfg:       cfg,
-		store:     store,
-		now:       now,
-		stopCh:    make(chan struct{}),
-		wakeCh:    make(chan struct{}, 1),
-		inFlight:  make(map[string]struct{}),
+		transport:    transport,
+		cfg:          cfg,
+		store:        store,
+		now:          now,
+		stopCh:       make(chan struct{}),
+		wakeCh:       make(chan struct{}, 1),
+		inFlight:     make(map[string]struct{}),
+		pendingState: make(map[string]pendingStateUpdate),
 	}
 }
 
@@ -77,7 +86,7 @@ func (s *warmupService) start() {
 	}()
 }
 
-func (s *warmupService) stop() {
+func (s *warmupService) beginStop() {
 	if s == nil {
 		return
 	}
@@ -86,6 +95,14 @@ func (s *warmupService) stop() {
 		s.stopping = true
 		close(s.stopCh)
 	}
+	s.mu.Unlock()
+}
+
+func (s *warmupService) waitStop() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
 	started := s.started
 	done := s.doneCh
 	s.mu.Unlock()
@@ -93,6 +110,20 @@ func (s *warmupService) stop() {
 		<-done
 	}
 	s.wg.Wait()
+}
+
+func (s *warmupService) stop() {
+	s.beginStop()
+	s.waitStop()
+}
+
+func (s *warmupService) isStopping() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopping
 }
 
 func (s *warmupService) wake() {
@@ -141,14 +172,31 @@ func (s *warmupService) loop() {
 		}
 		if !now.Before(nextReconcile) {
 			_ = s.reconcile(now)
-			nextReconcile = s.now().UTC().Add(time.Duration(s.cfg.ReconcileSeconds) * time.Second)
+			now = s.now().UTC()
+			nextReconcile = now.Add(time.Duration(s.cfg.ReconcileSeconds) * time.Second)
 		}
-		s.dispatchDue(now)
+		pendingErr := s.retryPendingState()
+		var dispatchErr error
+		if pendingErr == nil {
+			dispatchErr = s.dispatchDue(now)
+		}
+		stateErr := pendingErr
+		if dispatchErr != nil {
+			stateErr = dispatchErr
+		}
 		wait := nextReconcile.Sub(now)
 		if wait < 0 {
 			wait = 0
 		}
-		if wakeAt := s.nextWake(s.store.Snapshot(), now); !wakeAt.IsZero() {
+		if stateErr != nil {
+			retryWait := time.Duration(s.cfg.RetryBaseSeconds) * time.Second
+			if retryWait <= 0 {
+				retryWait = time.Second
+			}
+			if wait == 0 || retryWait < wait {
+				wait = retryWait
+			}
+		} else if wakeAt := s.nextWake(s.store.Snapshot(), now); !wakeAt.IsZero() {
 			delta := wakeAt.Sub(now)
 			if delta <= 0 {
 				wait = 0
@@ -192,12 +240,13 @@ func (s *warmupService) reconcile(now time.Time) error {
 		s.mu.Unlock()
 		return err
 	}
-	_, err = s.store.UpdateIfChanged(func(sf *stateFile) (bool, error) {
+	persisted, err := s.store.UpdateIfChanged(func(sf *stateFile) (bool, error) {
+
 		seen := make(map[string]struct{}, len(entries))
 		changed := false
 		for _, entry := range entries {
 			key := authKey(entry)
-			if key == "" {
+			if key == "" || !isCodexAuth(entry) {
 				continue
 			}
 			seen[key] = struct{}{}
@@ -237,6 +286,11 @@ func (s *warmupService) reconcile(now time.Time) error {
 			if _, ok := seen[id]; ok {
 				continue
 			}
+			if !isTrackedStoredAuth(item) {
+				delete(sf.Auths, id)
+				changed = true
+				continue
+			}
 			if item.Present || item.Eligible {
 				item.Present = false
 				item.Eligible = false
@@ -249,19 +303,23 @@ func (s *warmupService) reconcile(now time.Time) error {
 		s.mu.Lock()
 		s.lastReconcileAt = now
 		s.lastReconcileError = truncateMessage(err.Error(), maxWarmupErrorMessageSize)
+		s.lastStateError = s.lastReconcileError
 		s.mu.Unlock()
 		return err
 	}
 	s.mu.Lock()
 	s.lastReconcileAt = now
 	s.lastReconcileError = ""
+	if persisted {
+		s.lastStateError = ""
+	}
 	s.mu.Unlock()
 	return nil
 }
 
-func (s *warmupService) dispatchDue(now time.Time) {
+func (s *warmupService) dispatchDue(now time.Time) error {
 	if s == nil || s.transport == nil {
-		return
+		return nil
 	}
 	now = now.UTC()
 	snap := s.store.Snapshot()
@@ -280,8 +338,26 @@ func (s *warmupService) dispatchDue(now time.Time) {
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		_, _ = s.tryLaunch(id, "schedule", now)
+		if _, err := s.tryLaunch(id, "schedule", now); err != nil {
+			if isClaimSkipError(err) {
+				continue
+			}
+			wrapped := fmt.Errorf("persist warmup claim for %s: %w", id, err)
+			s.recordStateError(wrapped)
+			return wrapped
+		}
 	}
+	return nil
+}
+
+func isClaimSkipError(err error) bool {
+	return errors.Is(err, errAuthNotFound) ||
+		errors.Is(err, errAuthNotEligible) ||
+		errors.Is(err, errAuthParked) ||
+		errors.Is(err, errAuthLeased) ||
+		errors.Is(err, errAuthNotDue) ||
+		errors.Is(err, errAuthInFlight) ||
+		errors.Is(err, errServiceStopped)
 }
 
 func (s *warmupService) tryLaunch(authID, source string, now time.Time) (bool, error) {
@@ -289,9 +365,9 @@ func (s *warmupService) tryLaunch(authID, source string, now time.Time) (bool, e
 		return false, err
 	}
 	go func() {
+		defer s.wake()
 		defer s.release(authID, true)
 		s.execute(authID, source, now)
-		s.wake()
 	}()
 	return true, nil
 }
@@ -351,6 +427,7 @@ func (s *warmupService) claim(authID, source string, now time.Time, async bool) 
 		s.mu.Unlock()
 		return err
 	}
+	s.clearStateError()
 	return nil
 }
 
@@ -369,9 +446,9 @@ func (s *warmupService) runOnce(authID, source string, now time.Time) error {
 	if err := s.claim(authID, source, now, false); err != nil {
 		return err
 	}
+	defer s.wake()
 	defer s.release(authID, false)
 	s.execute(authID, source, now)
-	s.wake()
 	return nil
 }
 
@@ -382,6 +459,10 @@ type warmupRequestBody struct {
 }
 
 func (s *warmupService) execute(authID, source string, startedAt time.Time) {
+	if s.isStopping() {
+		s.recordInterrupted(authID, source, startedAt.UTC(), 0)
+		return
+	}
 	body, errMarshal := json.Marshal(warmupRequestBody{
 		Model:           s.cfg.Model,
 		Input:           s.cfg.Prompt,
@@ -411,22 +492,27 @@ func (s *warmupService) execute(authID, source string, startedAt time.Time) {
 	durationMs := end.Sub(start).Milliseconds()
 	completedAt := end.UTC()
 	if errCall != nil {
+		if s.isStopping() {
+			s.recordInterrupted(authID, source, completedAt, durationMs)
+			return
+		}
 		status, message := classifyHostError(errCall)
 		s.recordFailure(authID, source, completedAt, status, errors.New(message), durationMs)
 		return
 	}
 	statusCode := resp.StatusCode
-	if statusCode == 0 {
-		statusCode = http.StatusOK
-	}
 	if statusCode < 200 || statusCode >= 300 {
+		if s.isStopping() {
+			s.recordInterrupted(authID, source, completedAt, durationMs)
+			return
+		}
 		s.recordFailure(authID, source, completedAt, statusCode, fmt.Errorf("upstream returned status %d", statusCode), durationMs)
 		return
 	}
 	result := parseCodexQuotaHeaders(resp.Headers)
 	fireDelay := time.Duration(s.cfg.FireDelaySeconds) * time.Second
 	nowUTC := completedAt
-	errUpdate := s.store.Update(func(sf *stateFile) error {
+	applyResult := func(sf *stateFile) error {
 		item := sf.Auths[authID]
 		if item == nil {
 			return errAuthNotFound
@@ -500,14 +586,14 @@ func (s *warmupService) execute(authID, source string, startedAt time.Time) {
 			}
 		}
 		return nil
-	})
-	_ = errUpdate
+	}
+	s.commitStateUpdate(authID, "persist warmup result", applyResult)
 }
 
 func (s *warmupService) recordFailure(authID, source string, at time.Time, status int, cause error, durationMs int64) {
 	at = at.UTC()
 	message := truncateMessage(cause.Error(), maxWarmupErrorMessageSize)
-	_ = s.store.Update(func(sf *stateFile) error {
+	applyFailure := func(sf *stateFile) error {
 		item := sf.Auths[authID]
 		if item == nil {
 			return errAuthNotFound
@@ -525,7 +611,111 @@ func (s *warmupService) recordFailure(authID, source string, at time.Time, statu
 			time.Duration(s.cfg.RetryMaxSeconds)*time.Second)
 		item.NextRunAt = at.Add(backoff)
 		return nil
-	})
+	}
+	s.commitStateUpdate(authID, "persist warmup failure", applyFailure)
+}
+
+func (s *warmupService) recordInterrupted(authID, source string, at time.Time, durationMs int64) {
+	at = at.UTC()
+	applyInterrupted := func(sf *stateFile) error {
+		item := sf.Auths[authID]
+		if item == nil {
+			return errAuthNotFound
+		}
+		item.LeaseUntil = time.Time{}
+		item.LastAttemptAt = at
+		item.LastAttemptSource = source
+		item.LastDurationMs = durationMs
+		return nil
+	}
+	s.commitStateUpdate(authID, "persist interrupted warmup", applyInterrupted)
+}
+
+func (s *warmupService) commitStateUpdate(authID, description string, apply func(*stateFile) error) {
+	err := s.store.Update(apply)
+	if err != nil {
+		if !errors.Is(err, errAuthNotFound) {
+			s.queuePendingStateUpdate(authID, description, apply)
+		}
+		s.recordStateError(fmt.Errorf("%s for %s: %w", description, authID, err))
+		return
+	}
+	s.removePendingStateUpdate(authID)
+	s.clearStateError()
+}
+
+func (s *warmupService) queuePendingStateUpdate(authID, description string, apply func(*stateFile) error) {
+	if s == nil || apply == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.pendingState == nil {
+		s.pendingState = make(map[string]pendingStateUpdate)
+	}
+	s.pendingState[authID] = pendingStateUpdate{description: description, apply: apply}
+	s.mu.Unlock()
+}
+
+func (s *warmupService) removePendingStateUpdate(authID string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.pendingState, authID)
+	s.mu.Unlock()
+}
+
+func (s *warmupService) retryPendingState() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if len(s.pendingState) == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	type pendingItem struct {
+		authID string
+		update pendingStateUpdate
+	}
+	items := make([]pendingItem, 0, len(s.pendingState))
+	for authID, update := range s.pendingState {
+		items = append(items, pendingItem{authID: authID, update: update})
+	}
+	s.mu.Unlock()
+	sort.Slice(items, func(i, j int) bool { return items[i].authID < items[j].authID })
+	for _, item := range items {
+		if err := s.store.Update(item.update.apply); err != nil {
+			if errors.Is(err, errAuthNotFound) {
+				s.removePendingStateUpdate(item.authID)
+				continue
+			}
+			wrapped := fmt.Errorf("%s for %s: %w", item.update.description, item.authID, err)
+			s.recordStateError(wrapped)
+			return wrapped
+		}
+		s.removePendingStateUpdate(item.authID)
+	}
+	s.clearStateError()
+	return nil
+}
+
+func (s *warmupService) recordStateError(err error) {
+	if s == nil || err == nil {
+		return
+	}
+	s.mu.Lock()
+	s.lastStateError = truncateMessage(err.Error(), maxWarmupErrorMessageSize)
+	s.mu.Unlock()
+}
+
+func (s *warmupService) clearStateError() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.lastStateError = ""
+	s.mu.Unlock()
 }
 
 func classifyHostError(err error) (int, string) {
@@ -575,30 +765,50 @@ func truncateMessage(raw string, limit int) string {
 	if limit <= 0 || len(raw) <= limit {
 		return raw
 	}
-	if limit <= 3 {
-		return raw[:limit]
+	suffix := ""
+	budget := limit
+	if limit > 3 {
+		suffix = "..."
+		budget = limit - 3
 	}
-	return raw[:limit-3] + "..."
+	cut := budget
+	for cut > 0 && cut < len(raw) && !utf8.RuneStart(raw[cut]) {
+		cut--
+	}
+	if cut < 0 {
+		cut = 0
+	}
+	return raw[:cut] + suffix
 }
 
 func authKey(entry pluginapi.HostAuthFileEntry) string {
-	if id := strings.TrimSpace(entry.ID); id != "" {
-		return id
-	}
-	if name := strings.TrimSpace(entry.Name); name != "" {
-		return "name:" + name
-	}
-	if idx := strings.TrimSpace(entry.AuthIndex); idx != "" {
-		return "auth_index:" + idx
-	}
-	return ""
+	return strings.TrimSpace(entry.ID)
 }
 
 func codexProviderLabel(entry pluginapi.HostAuthFileEntry) string {
+	if isCodexAuth(entry) {
+		return "codex"
+	}
 	if p := strings.TrimSpace(entry.Provider); p != "" {
 		return p
 	}
 	return strings.TrimSpace(entry.Type)
+}
+
+func isCodexAuth(entry pluginapi.HostAuthFileEntry) bool {
+	return strings.EqualFold(strings.TrimSpace(entry.Provider), "codex") ||
+		strings.EqualFold(strings.TrimSpace(entry.Type), "codex")
+}
+
+func isTrackedStoredAuth(item *authState) bool {
+	if item == nil {
+		return false
+	}
+	id := strings.TrimSpace(item.AuthID)
+	if id == "" || strings.HasPrefix(id, "name:") || strings.HasPrefix(id, "auth_index:") {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(item.Provider), "codex")
 }
 
 func isEligibleCodex(entry pluginapi.HostAuthFileEntry) bool {
@@ -608,8 +818,7 @@ func isEligibleCodex(entry pluginapi.HostAuthFileEntry) bool {
 	if entry.Disabled || strings.EqualFold(strings.TrimSpace(entry.Status), "disabled") {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(entry.Provider), "codex") ||
-		strings.EqualFold(strings.TrimSpace(entry.Type), "codex")
+	return isCodexAuth(entry)
 }
 
 func modelScopedParkReason(result quotaParseResult) string {
@@ -696,8 +905,8 @@ func windowResetEstimate(fallbackNow time.Time, w quotaWindow) time.Time {
 	if w.ResetAtUnix > 0 {
 		return time.Unix(w.ResetAtUnix, 0).UTC()
 	}
-	if w.ResetAfterSeconds > 0 {
-		return fallbackNow.UTC().Add(time.Duration(w.ResetAfterSeconds) * time.Second)
+	if duration, ok := durationFromSeconds(w.ResetAfterSeconds); ok {
+		return fallbackNow.UTC().Add(duration)
 	}
 	return time.Time{}
 }
@@ -851,6 +1060,7 @@ func (s *warmupService) status() serviceStatus {
 		Stopped:            s.stopping,
 		LastReconcileAt:    s.lastReconcileAt,
 		LastReconcileError: s.lastReconcileError,
+		LastStateError:     s.lastStateError,
 		InFlight:           inFlight,
 	}
 }
@@ -860,5 +1070,6 @@ type serviceStatus struct {
 	Stopped            bool      `json:"stopped"`
 	LastReconcileAt    time.Time `json:"last_reconcile_at,omitzero"`
 	LastReconcileError string    `json:"last_reconcile_error,omitempty"`
+	LastStateError     string    `json:"last_state_error,omitempty"`
 	InFlight           []string  `json:"in_flight,omitempty"`
 }

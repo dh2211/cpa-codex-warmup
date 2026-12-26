@@ -8,6 +8,7 @@ import (
 )
 
 type pluginRuntime struct {
+	lifecycleMu sync.Mutex
 	mu          sync.Mutex
 	now         func() time.Time
 	cfg         Config
@@ -27,43 +28,56 @@ func (rt *pluginRuntime) configure(transport hostTransport, cfg Config) error {
 	if transport == nil {
 		return fmt.Errorf("host callback transport is unavailable")
 	}
+	rt.lifecycleMu.Lock()
+	defer rt.lifecycleMu.Unlock()
+
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
 	if rt.closed {
+		rt.mu.Unlock()
 		return fmt.Errorf("plugin runtime is shut down")
 	}
 	store := rt.store
 	if !rt.initialized || store == nil || store.Path() != cfg.StateFile {
 		opened, err := openStateStore(cfg.StateFile, rt.now)
 		if err != nil {
+			rt.mu.Unlock()
 			return err
 		}
 		store = opened
 	}
-
 	oldCfg := rt.cfg
 	oldTransport := rt.transport
 	oldStore := rt.store
 	oldSvc := rt.svc
+	wasQuiesced := rt.quiesced
 	if oldSvc != nil {
-		oldSvc.stop()
+		oldSvc.beginStop()
+	}
+	rt.mu.Unlock()
+
+	if oldSvc != nil {
+		oldSvc.waitStop()
 	}
 	if _, err := store.ApplyProbeSignature(cfg.ProbeSignature(), rt.now()); err != nil {
-		if oldSvc != nil && oldTransport != nil && oldStore != nil {
+		if !wasQuiesced && oldSvc != nil && oldTransport != nil && oldStore != nil {
 			restarted := newWarmupService(oldTransport, oldCfg, oldStore, rt.now)
 			restarted.start()
+			rt.mu.Lock()
 			rt.svc = restarted
+			rt.mu.Unlock()
 		}
 		return err
 	}
 	svc := newWarmupService(transport, cfg, store, rt.now)
 	svc.start()
+	rt.mu.Lock()
 	rt.cfg = cfg
 	rt.transport = transport
 	rt.store = store
 	rt.svc = svc
 	rt.initialized = true
 	rt.quiesced = false
+	rt.mu.Unlock()
 	return nil
 }
 
@@ -76,42 +90,53 @@ func (rt *pluginRuntime) reconfigure(transport hostTransport, cfg Config) error 
 }
 
 func (rt *pluginRuntime) quiesce() {
+	rt.lifecycleMu.Lock()
+	defer rt.lifecycleMu.Unlock()
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
 	if rt.closed {
+		rt.mu.Unlock()
 		return
 	}
 	rt.quiesced = true
-	if rt.svc != nil {
-		rt.svc.stop()
+	svc := rt.svc
+	if svc != nil {
+		svc.beginStop()
+	}
+	rt.mu.Unlock()
+	if svc != nil {
+		svc.waitStop()
 	}
 }
 
 func (rt *pluginRuntime) shutdown() {
+	rt.lifecycleMu.Lock()
+	defer rt.lifecycleMu.Unlock()
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
 	if rt.closed {
+		rt.mu.Unlock()
 		return
 	}
 	rt.closed = true
-	if rt.svc != nil {
-		rt.svc.stop()
+	svc := rt.svc
+	if svc != nil {
+		svc.beginStop()
+	}
+	rt.mu.Unlock()
+	if svc != nil {
+		svc.waitStop()
 	}
 }
 
 func (rt *pluginRuntime) trigger(authID string) (triggerResult, error) {
 	rt.mu.Lock()
+	defer rt.mu.Unlock()
 	if rt.closed {
-		rt.mu.Unlock()
-		return triggerResult{}, fmt.Errorf("plugin runtime is shut down")
+		return triggerResult{}, fmt.Errorf("%w: plugin runtime is shut down", errServiceStopped)
 	}
-	svc := rt.svc
-	initialized := rt.initialized
-	rt.mu.Unlock()
-	if !initialized || svc == nil {
+	if !rt.initialized || rt.svc == nil {
 		return triggerResult{}, errServiceStopped
 	}
-	return svc.Trigger(authID, rt.now())
+	return rt.svc.Trigger(authID, rt.now())
 }
 
 type configStatus struct {

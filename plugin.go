@@ -26,9 +26,16 @@ type registration struct {
 	Capabilities  registrationCapabilities `json:"capabilities"`
 }
 
-func pluginRegistration() registration {
+func negotiatedSchemaVersion(hostSchemaVersion uint32) uint32 {
+	if hostSchemaVersion == 0 || hostSchemaVersion > pluginabi.SchemaVersion {
+		return pluginabi.SchemaVersion
+	}
+	return hostSchemaVersion
+}
+
+func pluginRegistration(hostSchemaVersion uint32) registration {
 	return registration{
-		SchemaVersion: pluginabi.SchemaVersion,
+		SchemaVersion: negotiatedSchemaVersion(hostSchemaVersion),
 		Metadata: pluginapi.Metadata{
 			Name:             pluginID,
 			Version:          pluginVersion,
@@ -92,7 +99,7 @@ func dispatchRPC(method string, req rpcRequest, doer hostDoer) (any, error) {
 			}
 			return nil, pluginabi.NewError(code, err.Error())
 		}
-		return pluginRegistration(), nil
+		return pluginRegistration(lifecycle.SchemaVersion), nil
 	case pluginabi.MethodPluginQuiesce:
 		runtimeSingleton.quiesce()
 		return struct{}{}, nil

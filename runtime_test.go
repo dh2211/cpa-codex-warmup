@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -135,13 +136,16 @@ func TestManagementStatusAndDashboard(t *testing.T) {
 	if got := dashboard.Headers.Get("Content-Type"); !strings.Contains(got, "text/html") {
 		t.Fatalf("dashboard Content-Type = %q", got)
 	}
+	if got := dashboard.Headers.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("dashboard Cache-Control = %q, want no-store", got)
+	}
 	body := string(dashboard.Body)
-	if !strings.Contains(body, "Codex Warmup") || !strings.Contains(body, "Label A") || !strings.Contains(body, "headers_primary") {
+	if !strings.Contains(body, "Codex Warmup") || !strings.Contains(body, "Auth 1") || !strings.Contains(body, "Summary") {
 		t.Fatalf("dashboard missing expected content")
 	}
-	for _, raw := range []string{"<b>Label A</b>", "<script>alert(1)</script>", "<img src=x onerror=alert(2)>"} {
+	for _, raw := range []string{"<b>Label A</b>", "<script>alert(1)</script>", "<img src=x onerror=alert(2)>", "Label A", "A@example.test", "headers_primary", "alert(1)"} {
 		if strings.Contains(body, raw) {
-			t.Fatalf("dashboard did not escape %q", raw)
+			t.Fatalf("dashboard leaked sensitive value %q", raw)
 		}
 	}
 	if strings.Contains(body, cfg.StateFile) {
@@ -176,7 +180,9 @@ func TestManagementRunEndpoint(t *testing.T) {
 	clock := &fakeClock{t: now}
 	cfg := testConfigFor(t)
 	transport := &fakeTransport{}
-	transport.setAuths(codexAuth("A"), codexAuth("B"), pluginapi.HostAuthFileEntry{ID: "C", Provider: "openai", Type: "openai", Status: "active"})
+	disabledCodex := codexAuth("D")
+	disabledCodex.Disabled = true
+	transport.setAuths(codexAuth("A"), codexAuth("B"), pluginapi.HostAuthFileEntry{ID: "C", Provider: "openai", Type: "openai", Status: "active"}, disabledCodex)
 	rt, store := newInitializedRuntime(t, cfg, transport, clock)
 	if err := rt.svc.reconcile(now); err != nil {
 		t.Fatal(err)
@@ -265,10 +271,15 @@ func TestManagementRunEndpoint(t *testing.T) {
 	} else if errBody := decodeManagementJSON[managementErrorResponse](t, resp); errBody.Error.Code != "auth_not_found" {
 		t.Fatalf("missing error = %+v", errBody)
 	}
-	if resp := rt.handleManagement(managementRequest{Method: http.MethodPost, Path: "/v0/management/codex-warmup/run", Body: []byte(`{"auth_id":"C"}`)}); resp.StatusCode != http.StatusConflict {
-		t.Fatalf("run ineligible status = %d", resp.StatusCode)
+	if resp := rt.handleManagement(managementRequest{Method: http.MethodPost, Path: "/v0/management/codex-warmup/run", Body: []byte(`{"auth_id":"C"}`)}); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("run untracked non-codex status = %d, want 404", resp.StatusCode)
+	} else if errBody := decodeManagementJSON[managementErrorResponse](t, resp); errBody.Error.Code != "auth_not_found" {
+		t.Fatalf("untracked non-codex error = %+v", errBody)
+	}
+	if resp := rt.handleManagement(managementRequest{Method: http.MethodPost, Path: "/v0/management/codex-warmup/run", Body: []byte(`{"auth_id":"D"}`)}); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("run disabled codex status = %d, want 409", resp.StatusCode)
 	} else if errBody := decodeManagementJSON[managementErrorResponse](t, resp); errBody.Error.Code != "auth_not_eligible" {
-		t.Fatalf("ineligible error = %+v", errBody)
+		t.Fatalf("disabled codex error = %+v", errBody)
 	}
 	if resp := rt.handleManagement(managementRequest{Method: http.MethodPost, Path: "/v0/management/codex-warmup/run", Body: []byte(`{bad`)}); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid JSON status = %d", resp.StatusCode)
@@ -413,6 +424,13 @@ func TestRuntimeRegisterQuiesceReconfigureShutdown(t *testing.T) {
 	}
 	if _, err := rt.trigger("A"); err == nil {
 		t.Fatal("trigger after shutdown succeeded")
+	}
+	resp := rt.handleManagement(managementRequest{Method: http.MethodPost, Path: "/v0/management/codex-warmup/run", Body: []byte(`{"auth_id":"A"}`)})
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("run after shutdown status = %d, want 503 (body=%s)", resp.StatusCode, resp.Body)
+	}
+	if errBody := decodeManagementJSON[managementErrorResponse](t, resp); errBody.Error.Code != "service_stopped" {
+		t.Fatalf("run after shutdown error = %+v", errBody)
 	}
 }
 
@@ -573,6 +591,281 @@ func TestManagementRequestJSONBase64BodyCompatibility(t *testing.T) {
 	}
 	if string(req.Body) != string(body) {
 		t.Fatalf("decoded body = %q, want %q", req.Body, body)
+	}
+}
+
+func TestDashboardRedactsSensitiveDetails(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	status := statusResponse{
+		Plugin:      pluginID,
+		Version:     pluginVersion,
+		GeneratedAt: now,
+		Initialized: true,
+		Config:      &configStatus{Model: "secret-model", Prompt: "secret-prompt"},
+		Service: serviceStatus{
+			LastReconcileError: "secret-reconcile-error",
+			LastStateError:     "secret-state-error",
+		},
+		Summary: statusSummary{Total: 1, Eligible: 1, Parked: 1},
+		Auths: []authStatus{{
+			authState: authState{
+				AuthID:      "secret-auth-id",
+				AuthIndex:   "secret-auth-index",
+				Name:        "secret-file.json",
+				Label:       "secret-label",
+				Email:       "secret@example.test",
+				Provider:    "secret-provider",
+				Status:      "secret-status",
+				Parked:      true,
+				ParkCode:    "secret-park-code",
+				ParkReason:  "secret-park-reason",
+				LastWarning: "secret-warning",
+				LastError:   "secret-error",
+				Quota: &quotaRecord{
+					WindowSource:       "secret-window-source",
+					ActiveLimit:        "secret-active-limit",
+					PlanType:           "secret-plan-type",
+					OtherWindowSummary: "secret-other-window",
+				},
+			},
+			Due: true,
+		}},
+	}
+	body := string(renderDashboard(status))
+	for _, secret := range []string{
+		"secret-model", "secret-prompt", "secret-reconcile-error", "secret-state-error",
+		"secret-auth-id", "secret-auth-index", "secret-file.json", "secret-label",
+		"secret@example.test", "secret-provider", "secret-status", "secret-park-code",
+		"secret-park-reason", "secret-warning", "secret-error", "secret-window-source",
+		"secret-active-limit", "secret-plan-type", "secret-other-window",
+	} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("dashboard leaked sensitive value %q", secret)
+		}
+	}
+	for _, want := range []string{"Codex Warmup", "Summary", "Auth 1", "parked", "Auth list reconciliation failed"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("dashboard missing %q", want)
+		}
+	}
+}
+
+func TestManagementRunRejectsMalformedBody(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{t: now}
+	cfg := testConfigFor(t)
+	transport := &fakeTransport{}
+	transport.setAuths(codexAuth("A"))
+	rt, store := newInitializedRuntime(t, cfg, transport, clock)
+	if err := rt.svc.reconcile(now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(func(sf *stateFile) error {
+		item := sf.Auths["A"]
+		item.Parked = true
+		item.ParkCode = "model_scoped_limit"
+		item.NextRunAt = time.Time{}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bodies := []string{
+		`{"authId":"A"}`,
+		`{"id":"A"}`,
+		`{"auth_id":null}`,
+		`{"auth_id":""}`,
+		`{"auth_id":123}`,
+		`null`,
+		`{} trailing`,
+		`[]`,
+	}
+	for _, body := range bodies {
+		resp := rt.handleManagement(managementRequest{
+			Method: http.MethodPost,
+			Path:   "/v0/management/codex-warmup/run",
+			Body:   []byte(body),
+		})
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("body %q status = %d, want 400 (body=%s)", body, resp.StatusCode, resp.Body)
+		}
+		if errBody := decodeManagementJSON[managementErrorResponse](t, resp); errBody.Error.Code != "invalid_json" {
+			t.Fatalf("body %q error = %+v, want invalid_json", body, errBody)
+		}
+	}
+	item := store.Snapshot().Auths["A"]
+	if !item.Parked || item.ParkCode != "model_scoped_limit" || !item.NextRunAt.IsZero() {
+		t.Fatalf("malformed run body mutated auth state: %+v", item)
+	}
+}
+
+func TestFailedReconfigureAfterQuiesceKeepsSchedulerStopped(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{t: now}
+	cfg := nestedStateConfig(t)
+	cfg.QuietStartupDelay = 60000
+	transport := &fakeTransport{}
+	transport.setAuths(codexAuth("A"))
+	rt := newPluginRuntime()
+	rt.now = clock.Now
+	if err := rt.register(transport, cfg); err != nil {
+		t.Fatalf("register() error = %v", err)
+	}
+	rt.quiesce()
+	breakStateStorePath(t, cfg.StateFile)
+	cfg2 := cfg
+	cfg2.Model = "gpt-5.4"
+	if err := rt.reconfigure(transport, cfg2); err == nil {
+		t.Fatal("reconfigure() error = nil, want state persistence failure")
+	}
+	status := rt.status()
+	if !status.Quiesced {
+		t.Fatalf("Quiesced = false after failed reconfigure, want true")
+	}
+	if !status.Service.Stopped {
+		t.Fatalf("Service.Stopped = false after failed reconfigure of quiesced runtime: %+v", status.Service)
+	}
+	if transport.callCount() != 0 {
+		t.Fatalf("transport calls = %d, want 0 while quiesced", transport.callCount())
+	}
+}
+
+func TestFailedReconfigureWithoutQuiesceRestartsOldService(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{t: now}
+	cfg := nestedStateConfig(t)
+	cfg.QuietStartupDelay = 60000
+	transport := &fakeTransport{}
+	transport.setAuths(codexAuth("A"))
+	transport.setRespond(func(pluginapi.HostModelExecutionRequest) (pluginapi.HostModelExecutionResponse, error) {
+		return normalWarmupResponse(now, 17), nil
+	})
+	rt := newPluginRuntime()
+	rt.now = clock.Now
+	if err := rt.register(transport, cfg); err != nil {
+		t.Fatalf("register() error = %v", err)
+	}
+	defer rt.shutdown()
+	breakStateStorePath(t, cfg.StateFile)
+	cfg2 := cfg
+	cfg2.Model = "gpt-5.4"
+	if err := rt.reconfigure(transport, cfg2); err == nil {
+		t.Fatal("reconfigure() error = nil, want state persistence failure")
+	}
+	status := rt.status()
+	if status.Quiesced {
+		t.Fatal("Quiesced = true after failed reconfigure of running runtime")
+	}
+	if status.Service.Stopped || !status.Service.Started {
+		t.Fatalf("old service not restarted after failed reconfigure: %+v", status.Service)
+	}
+	if status.Config == nil || status.Config.Model != cfg.Model {
+		t.Fatalf("config = %+v, want old model %q", status.Config, cfg.Model)
+	}
+	restoreStateStorePath(t, cfg.StateFile)
+	svc := rt.svc
+	if err := svc.reconcile(now); err != nil {
+		t.Fatalf("reconcile() after recovery error = %v", err)
+	}
+	if _, err := rt.trigger("A"); err != nil {
+		t.Fatalf("trigger() on restarted service error = %v", err)
+	}
+	waitFor(t, 2*time.Second, func() bool { return transport.callCount() == 1 })
+	if req := transport.lastCall(); req.Model != cfg.Model {
+		t.Fatalf("restarted warmup model = %q, want old model %q", req.Model, cfg.Model)
+	}
+}
+
+func TestLifecycleStatusDoesNotBlockOnInFlightHostCall(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{t: now}
+	cfg := testConfigFor(t)
+	transport := &fakeTransport{
+		execStarted: make(chan pluginapi.HostModelExecutionRequest, 1),
+		release:     make(chan struct{}),
+	}
+	transport.setAuths(codexAuth("A"))
+	transport.setRespond(func(pluginapi.HostModelExecutionRequest) (pluginapi.HostModelExecutionResponse, error) {
+		return normalWarmupResponse(now, 5), nil
+	})
+	rt := newPluginRuntime()
+	rt.now = clock.Now
+	if err := rt.register(transport, cfg); err != nil {
+		t.Fatalf("register() error = %v", err)
+	}
+	defer func() {
+		select {
+		case <-transport.release:
+		default:
+			close(transport.release)
+		}
+		rt.shutdown()
+	}()
+	select {
+	case <-transport.execStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("warmup did not start")
+	}
+	quiesceDone := make(chan struct{})
+	go func() {
+		rt.quiesce()
+		close(quiesceDone)
+	}()
+	deadline := time.After(2 * time.Second)
+	for {
+		statusCh := make(chan statusResponse, 1)
+		go func() { statusCh <- rt.status() }()
+		select {
+		case status := <-statusCh:
+			if status.Quiesced {
+				if !status.Service.Stopped {
+					t.Fatalf("Service.Stopped = false while quiesced: %+v", status.Service)
+				}
+				goto releaseTransport
+			}
+			time.Sleep(5 * time.Millisecond)
+		case <-deadline:
+			t.Fatal("status blocked while quiesce waits for in-flight host call")
+		}
+	}
+releaseTransport:
+	close(transport.release)
+	select {
+	case <-quiesceDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("quiesce did not finish after releasing host call")
+	}
+}
+
+func TestRegistrationNegotiatesSchemaVersion(t *testing.T) {
+	cases := []struct {
+		requested uint32
+		want      uint32
+	}{
+		{requested: 0, want: pluginabi.SchemaVersion},
+		{requested: 3, want: 3},
+		{requested: pluginabi.SchemaVersion, want: pluginabi.SchemaVersion},
+		{requested: pluginabi.SchemaVersion + 5, want: pluginabi.SchemaVersion},
+	}
+	for _, tc := range cases {
+		t.Run(strconv.FormatUint(uint64(tc.requested), 10), func(t *testing.T) {
+			oldRuntime := runtimeSingleton
+			defer func() { runtimeSingleton = oldRuntime }()
+			runtimeSingleton = newPluginRuntime()
+			statePath := filepath.Join(t.TempDir(), "state.json")
+			cfgYAML := []byte("state_file: " + statePath + "\nstartup_delay_milliseconds: 60000\n")
+			regAny, err := dispatchRPC(pluginabi.MethodPluginRegister, rpcRequest{raw: mustJSON(t, lifecycleRequest{
+				ConfigYAML:    cfgYAML,
+				SchemaVersion: tc.requested,
+			})}, &fakeHostDoer{})
+			if err != nil {
+				t.Fatalf("register() error = %v", err)
+			}
+			reg := regAny.(registration)
+			if reg.SchemaVersion != tc.want {
+				t.Fatalf("SchemaVersion = %d, want %d for host version %d", reg.SchemaVersion, tc.want, tc.requested)
+			}
+			runtimeSingleton.shutdown()
+		})
 	}
 }
 

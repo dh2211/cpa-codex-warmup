@@ -9,6 +9,12 @@ import (
 	"time"
 )
 
+const (
+	sharedAccountActiveLimit        = "premium"
+	maxQuotaResetAfterSeconds       = 30 * 24 * 60 * 60
+	maxQuotaResetAtUnix       int64 = 253402300799 // 9999-12-31T23:59:59Z, max RFC3339 year
+)
+
 // quotaWindow is one primary or secondary quota window reported by Codex.
 type quotaWindow struct {
 	Family            string // empty for the unprefixed active-limit family
@@ -68,6 +74,7 @@ func parseCodexQuotaHeaders(headers http.Header) quotaParseResult {
 	sort.Slice(allowed, func(i, j int) bool { return allowed[i].name < allowed[j].name })
 
 	windowsByKey := make(map[string]*quotaWindow)
+	observedFamilies := make(map[string]struct{})
 	baseOrder := make([]string, 0)
 	namedOrder := make([]string, 0)
 	ensureWindow := func(family, source string) *quotaWindow {
@@ -80,6 +87,7 @@ func parseCodexQuotaHeaders(headers http.Header) quotaParseResult {
 		if family == "" {
 			baseOrder = append(baseOrder, key)
 		} else {
+			observedFamilies[family] = struct{}{}
 			namedOrder = append(namedOrder, key)
 		}
 		return window
@@ -90,12 +98,15 @@ func parseCodexQuotaHeaders(headers http.Header) quotaParseResult {
 		value := item.value
 		switch name {
 		case "x-codex-active-limit":
+			result.HasQuotaHeaders = true
 			result.ActiveLimit = strings.TrimSpace(value)
 			continue
 		case "x-codex-plan-type":
+			result.HasQuotaHeaders = true
 			result.PlanType = strings.TrimSpace(value)
 			continue
 		case "x-codex-limit-name":
+			result.HasQuotaHeaders = true
 			continue
 		}
 
@@ -149,7 +160,7 @@ func parseCodexQuotaHeaders(headers http.Header) quotaParseResult {
 				window.ResetAt = time.Unix(parsed, 0).UTC()
 			}
 		case "reset-after-seconds":
-			if parsed, ok := parseNonNegativeInt(value); ok {
+			if parsed, ok := parseNonNegativeInt(value); ok && parsed <= maxQuotaResetAfterSeconds {
 				window.ResetAfterSeconds = parsed
 			}
 		}
@@ -184,7 +195,7 @@ func parseCodexQuotaHeaders(headers http.Header) quotaParseResult {
 		})
 	}
 
-	result.ModelScoped, result.ModelScopedLimit = activeLimitMatchesNamedFamily(result.ActiveLimit, result.NamedFamilies)
+	result.ModelScoped, result.ModelScopedLimit = classifyActiveLimit(result.ActiveLimit, observedFamilies)
 	if !result.ModelScoped {
 		result.AccountFiveHour = selectFiveHourWindow(result.BaseWindows)
 	}
@@ -217,17 +228,22 @@ func selectFiveHourWindow(windows []quotaWindow) *quotaWindow {
 	return secondary
 }
 
-func activeLimitMatchesNamedFamily(activeLimit string, families map[string][]quotaWindow) (bool, string) {
+func classifyActiveLimit(activeLimit string, observedFamilies map[string]struct{}) (bool, string) {
 	active := normalizeLimitIdentifier(activeLimit)
-	if active == "" || len(families) == 0 {
+	if active == "" {
 		return false, ""
 	}
 	activeVariants := []string{active}
 	if trimmed := strings.TrimPrefix(active, "codex-"); trimmed != active && trimmed != "" {
 		activeVariants = append(activeVariants, trimmed)
 	}
-	familyNames := make([]string, 0, len(families))
-	for family := range families {
+	for _, variant := range activeVariants {
+		if variant == sharedAccountActiveLimit {
+			return false, ""
+		}
+	}
+	familyNames := make([]string, 0, len(observedFamilies))
+	for family := range observedFamilies {
 		familyNames = append(familyNames, family)
 	}
 	sort.Strings(familyNames)
@@ -242,7 +258,9 @@ func activeLimitMatchesNamedFamily(activeLimit string, families map[string][]quo
 			}
 		}
 	}
-	return false, ""
+	// Any active limit other than the shared account limit is treated as
+	// model-scoped even when the upstream omitted matching named-family headers.
+	return true, ""
 }
 
 func normalizeLimitIdentifier(raw string) string {
@@ -293,7 +311,17 @@ func parsePositiveUnix(raw string) (int64, bool) {
 	if value > 1_000_000_000_000 {
 		value /= 1000
 	}
+	if value <= 0 || value > maxQuotaResetAtUnix {
+		return 0, false
+	}
 	return value, true
+}
+
+func durationFromSeconds(seconds int) (time.Duration, bool) {
+	if seconds <= 0 || seconds > maxQuotaResetAfterSeconds || int64(seconds) > math.MaxInt64/int64(time.Second) {
+		return 0, false
+	}
+	return time.Duration(seconds) * time.Second, true
 }
 
 // nextRunFromWindow computes the next firing time from a reported 5-hour window.
@@ -305,8 +333,8 @@ func nextRunFromWindow(now time.Time, window quotaWindow, fireDelay time.Duratio
 	if window.ResetAtUnix > 0 {
 		candidate = time.Unix(window.ResetAtUnix, 0).UTC()
 	}
-	if window.ResetAfterSeconds > 0 {
-		relative := now.Add(time.Duration(window.ResetAfterSeconds) * time.Second)
+	if duration, ok := durationFromSeconds(window.ResetAfterSeconds); ok {
+		relative := now.Add(duration)
 		if candidate.IsZero() || relative.After(candidate) {
 			candidate = relative
 		}
@@ -321,5 +349,8 @@ func nextRunFromWindow(now time.Time, window quotaWindow, fireDelay time.Duratio
 		candidate = now.Add(fiveHourWindowDuration)
 	}
 	next := candidate.Add(fireDelay).UTC()
+	if next.Year() < 0 || next.Year() > 9999 {
+		return time.Time{}, false
+	}
 	return next, true
 }

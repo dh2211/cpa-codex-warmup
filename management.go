@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -43,7 +44,7 @@ func managementRegistrationResponse() managementRegistration {
 			{
 				Path:        resourceStatusPath,
 				Menu:        "Codex Warmup",
-				Description: "Shows per-auth Codex 5-hour warmup schedules, history, and parked warnings.",
+				Description: "Shows an aggregate and anonymized Codex warmup status summary.",
 			},
 		},
 	}
@@ -99,13 +100,34 @@ func (rt *pluginRuntime) handleManagement(req managementRequest) pluginapi.Manag
 func (rt *pluginRuntime) handleManagementRun(req managementRequest) pluginapi.ManagementResponse {
 	authID := ""
 	if body := bytes.TrimSpace(req.Body); len(body) > 0 {
+		if bytes.Equal(body, []byte("null")) {
+			return managementError(http.StatusBadRequest, "invalid_json", "request body must be a JSON object with an optional non-empty string auth_id field")
+		}
 		var input struct {
-			AuthID string `json:"auth_id"`
+			AuthID json.RawMessage `json:"auth_id"`
 		}
-		if err := json.Unmarshal(body, &input); err != nil {
-			return managementError(http.StatusBadRequest, "invalid_json", "request body must be JSON with an optional auth_id field")
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&input); err != nil {
+			return managementError(http.StatusBadRequest, "invalid_json", "request body must be a JSON object with an optional non-empty string auth_id field")
 		}
-		authID = strings.TrimSpace(input.AuthID)
+		if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			return managementError(http.StatusBadRequest, "invalid_json", "request body must contain a single JSON object")
+		}
+		if input.AuthID != nil {
+			rawAuthID := bytes.TrimSpace(input.AuthID)
+			if bytes.Equal(rawAuthID, []byte("null")) {
+				return managementError(http.StatusBadRequest, "invalid_json", "auth_id must be a non-empty string")
+			}
+			var value string
+			if err := json.Unmarshal(rawAuthID, &value); err != nil {
+				return managementError(http.StatusBadRequest, "invalid_json", "auth_id must be a non-empty string")
+			}
+			authID = strings.TrimSpace(value)
+			if authID == "" {
+				return managementError(http.StatusBadRequest, "invalid_json", "auth_id must be a non-empty string")
+			}
+		}
 	}
 	if authID == "" && req.Query != nil {
 		authID = strings.TrimSpace(req.Query.Get("auth_id"))
@@ -151,7 +173,8 @@ func (rt *pluginRuntime) dashboardResponse() pluginapi.ManagementResponse {
 	return pluginapi.ManagementResponse{
 		StatusCode: http.StatusOK,
 		Headers: http.Header{
-			"Content-Type": []string{"text/html; charset=utf-8"},
+			"Content-Type":  []string{"text/html; charset=utf-8"},
+			"Cache-Control": []string{"no-store"},
 		},
 		Body: body,
 	}
@@ -165,7 +188,8 @@ func managementJSON(statusCode int, value any) pluginapi.ManagementResponse {
 	return pluginapi.ManagementResponse{
 		StatusCode: statusCode,
 		Headers: http.Header{
-			"Content-Type": []string{"application/json; charset=utf-8"},
+			"Content-Type":  []string{"application/json; charset=utf-8"},
+			"Cache-Control": []string{"no-store"},
 		},
 		Body: raw,
 	}
@@ -182,7 +206,8 @@ func managementError(statusCode int, code, message string) pluginapi.ManagementR
 	return pluginapi.ManagementResponse{
 		StatusCode: statusCode,
 		Headers: http.Header{
-			"Content-Type": []string{"application/json; charset=utf-8"},
+			"Content-Type":  []string{"application/json; charset=utf-8"},
+			"Cache-Control": []string{"no-store"},
 		},
 		Body: raw,
 	}
@@ -230,9 +255,7 @@ func renderDashboard(status statusResponse) []byte {
 	out.WriteString(" &middot; refreshes every 30s</p>")
 
 	if status.Service.LastReconcileError != "" {
-		out.WriteString("<div class=\"error\"><strong>Auth list reconciliation failed:</strong> ")
-		out.WriteString(html.EscapeString(status.Service.LastReconcileError))
-		out.WriteString("</div>")
+		out.WriteString("<div class=\"error\"><strong>Auth list reconciliation failed.</strong> See the authenticated management status for details.</div>")
 	}
 	if status.Quiesced {
 		out.WriteString("<div class=\"warning\"><strong>Quiesced:</strong> scheduling is paused until the plugin is reconfigured or reloaded.</div>")
@@ -250,24 +273,11 @@ func renderDashboard(status statusResponse) []byte {
 	writeCard(&out, "Leased", fmt.Sprintf("%d", status.Summary.Leased))
 	out.WriteString("</div>")
 
-	out.WriteString("<h2>Configuration &amp; service</h2><dl>")
-	if status.Config != nil {
-		writeDefinition(&out, "model", status.Config.Model)
-		writeDefinition(&out, "prompt", status.Config.Prompt)
-		writeDefinition(&out, "max_output_tokens", fmt.Sprintf("%d", status.Config.MaxOutputTokens))
-		writeDefinition(&out, "fire_delay_seconds", fmt.Sprintf("%d", status.Config.FireDelaySeconds))
-		writeDefinition(&out, "reconcile_seconds", fmt.Sprintf("%d", status.Config.ReconcileSeconds))
-		writeDefinition(&out, "retry_base_seconds", fmt.Sprintf("%d", status.Config.RetryBaseSeconds))
-		writeDefinition(&out, "retry_max_seconds", fmt.Sprintf("%d", status.Config.RetryMaxSeconds))
-		writeDefinition(&out, "lease_seconds", fmt.Sprintf("%d", status.Config.LeaseSeconds))
-		writeDefinition(&out, "startup_delay_milliseconds", fmt.Sprintf("%d", status.Config.StartupDelayMillisecond))
-	}
+	out.WriteString("<h2>Service</h2><dl>")
 	writeDefinition(&out, "initialized", fmt.Sprintf("%t", status.Initialized))
 	writeDefinition(&out, "quiesced", fmt.Sprintf("%t", status.Quiesced))
+	writeDefinition(&out, "closed", fmt.Sprintf("%t", status.Closed))
 	writeDefinition(&out, "last_reconcile_at", formatTime(status.Service.LastReconcileAt))
-	if status.Service.LastReconcileError != "" {
-		writeDefinition(&out, "last_reconcile_error", status.Service.LastReconcileError)
-	}
 	out.WriteString("</dl>")
 
 	out.WriteString("<h2>Codex auths</h2>")
@@ -277,20 +287,19 @@ func renderDashboard(status statusResponse) []byte {
 		return out.Bytes()
 	}
 	out.WriteString("<div class=\"table-wrap\"><table><thead><tr>")
-	for _, heading := range []string{"Auth", "Status", "State", "Next run (UTC)", "Last attempt", "Last success", "Quota window", "Last error / warning"} {
+	for _, heading := range []string{"Auth", "State", "Scheduling"} {
 		out.WriteString("<th>")
 		out.WriteString(html.EscapeString(heading))
 		out.WriteString("</th>")
 	}
 	out.WriteString("</tr></thead><tbody>")
-	for _, item := range status.Auths {
-		out.WriteString("<tr><td>")
-		writeAuthIdentity(&out, &item.authState)
-		out.WriteString("</td><td>")
-		out.WriteString(html.EscapeString(item.Provider))
-		out.WriteString("<br><span class=\"muted\">status=<code>")
-		out.WriteString(html.EscapeString(item.Status))
-		out.WriteString("</code></span><br>")
+	for i, item := range status.Auths {
+		out.WriteString(fmt.Sprintf("<tr><td>Auth %d</td><td>", i+1))
+		if item.Eligible {
+			out.WriteString("<span class=\"badge ok\">eligible</span>")
+		} else {
+			out.WriteString("<span class=\"badge\">not eligible</span>")
+		}
 		if item.Disabled {
 			out.WriteString("<span class=\"badge err\">disabled</span>")
 		}
@@ -300,44 +309,27 @@ func renderDashboard(status statusResponse) []byte {
 		if !item.Present {
 			out.WriteString("<span class=\"badge warn\">not present</span>")
 		}
+		out.WriteString("</td><td>")
+		wrote := false
 		if item.InFlight {
 			out.WriteString("<span class=\"badge ok\">in flight</span>")
+			wrote = true
 		}
 		if item.LeaseActive {
 			out.WriteString("<span class=\"badge warn\">leased</span>")
-		}
-		out.WriteString("</td><td>")
-		if item.Eligible {
-			out.WriteString("<span class=\"badge ok\">eligible</span>")
-		} else {
-			out.WriteString("<span class=\"badge\">not eligible</span>")
-		}
-		if item.Due && !item.InFlight {
-			out.WriteString("<span class=\"badge warn\">due</span>")
+			wrote = true
 		}
 		if item.Parked {
 			out.WriteString("<span class=\"badge err\">parked</span>")
-			if item.ParkCode != "" {
-				out.WriteString("<br><code>")
-				out.WriteString(html.EscapeString(item.ParkCode))
-				out.WriteString("</code>")
-			}
+			wrote = true
 		}
-		out.WriteString("</td><td>")
-		out.WriteString(html.EscapeString(formatTime(item.NextRunAt)))
-		if !item.NextRunAt.IsZero() && item.NextRunAt.After(status.GeneratedAt) && !item.Parked {
-			out.WriteString("<br><span class=\"muted\">in ")
-			out.WriteString(html.EscapeString(item.NextRunAt.Sub(status.GeneratedAt).Round(time.Second).String()))
-			out.WriteString("</span>")
+		if item.Due && !item.InFlight && !item.LeaseActive {
+			out.WriteString("<span class=\"badge warn\">due</span>")
+			wrote = true
 		}
-		out.WriteString("</td><td>")
-		writeAttemptCell(&out, &item.authState)
-		out.WriteString("</td><td>")
-		out.WriteString(html.EscapeString(formatTime(item.LastSuccessAt)))
-		out.WriteString("</td><td>")
-		writeQuotaCell(&out, &item.authState)
-		out.WriteString("</td><td>")
-		writeMessagesCell(&out, &item.authState)
+		if !wrote {
+			out.WriteString("<span class=\"muted\">idle</span>")
+		}
 		out.WriteString("</td></tr>")
 	}
 	out.WriteString("</tbody></table></div>")
@@ -359,144 +351,6 @@ func writeDefinition(out *bytes.Buffer, key, value string) {
 	out.WriteString("</dt><dd><code>")
 	out.WriteString(html.EscapeString(value))
 	out.WriteString("</code></dd>")
-}
-
-func writeAuthIdentity(out *bytes.Buffer, item *authState) {
-	primary := strings.TrimSpace(item.Label)
-	if primary == "" {
-		primary = strings.TrimSpace(item.Email)
-	}
-	if primary == "" {
-		primary = strings.TrimSpace(item.Name)
-	}
-	if primary == "" {
-		primary = item.AuthID
-	}
-	out.WriteString("<strong>")
-	out.WriteString(html.EscapeString(primary))
-	out.WriteString("</strong><br><span class=\"muted\">id <code>")
-	out.WriteString(html.EscapeString(item.AuthID))
-	out.WriteString("</code></span>")
-	if item.Name != "" && item.Name != primary {
-		out.WriteString("<br><span class=\"muted\">file <code>")
-		out.WriteString(html.EscapeString(item.Name))
-		out.WriteString("</code></span>")
-	}
-	if item.Email != "" && item.Email != primary {
-		out.WriteString("<br><span class=\"muted\">")
-		out.WriteString(html.EscapeString(item.Email))
-		out.WriteString("</span>")
-	}
-}
-
-func writeAttemptCell(out *bytes.Buffer, item *authState) {
-	if item.LastAttemptAt.IsZero() {
-		out.WriteString("<span class=\"muted\">never</span>")
-		return
-	}
-	out.WriteString(html.EscapeString(formatTime(item.LastAttemptAt)))
-	if item.LastAttemptSource != "" {
-		out.WriteString("<br><span class=\"muted\">source <code>")
-		out.WriteString(html.EscapeString(item.LastAttemptSource))
-		out.WriteString("</code></span>")
-	}
-	if item.LastStatusCode != 0 || item.LastDurationMs != 0 {
-		out.WriteString("<br><span class=\"muted\">status ")
-		if item.LastStatusCode != 0 {
-			out.WriteString(fmt.Sprintf("%d", item.LastStatusCode))
-		} else {
-			out.WriteString("unknown")
-		}
-		out.WriteString(" &middot; ")
-		out.WriteString(html.EscapeString((time.Duration(item.LastDurationMs) * time.Millisecond).String()))
-		out.WriteString("</span>")
-	}
-	if item.ConsecutiveFailures > 0 {
-		out.WriteString("<br><span class=\"badge err\">failures ")
-		out.WriteString(fmt.Sprintf("%d", item.ConsecutiveFailures))
-		out.WriteString("</span>")
-	}
-}
-
-func writeQuotaCell(out *bytes.Buffer, item *authState) {
-	if item.Quota == nil {
-		out.WriteString("<span class=\"muted\">no measurement yet</span>")
-		return
-	}
-	q := item.Quota
-	if q.WindowSource != "" {
-		out.WriteString("<code>")
-		out.WriteString(html.EscapeString(q.WindowSource))
-		out.WriteString("</code><br>")
-	}
-	if q.WindowMinutes > 0 {
-		out.WriteString(fmt.Sprintf("%d min", q.WindowMinutes))
-		if q.UsedPercent != nil {
-			out.WriteString(fmt.Sprintf(" &middot; used %g%%", *q.UsedPercent))
-		}
-		out.WriteString("<br>")
-	}
-	if !q.ResetAt.IsZero() {
-		out.WriteString("reset ")
-		out.WriteString(html.EscapeString(formatTime(q.ResetAt)))
-		out.WriteString("<br>")
-	}
-	if q.ActiveLimit != "" {
-		out.WriteString("<span class=\"muted\">active_limit=<code>")
-		out.WriteString(html.EscapeString(q.ActiveLimit))
-		out.WriteString("</code></span>")
-	}
-	if q.PlanType != "" {
-		out.WriteString("<br><span class=\"muted\">plan=<code>")
-		out.WriteString(html.EscapeString(q.PlanType))
-		out.WriteString("</code></span>")
-	}
-	if q.SecondaryMinutes > 0 {
-		out.WriteString("<br><span class=\"muted\">secondary ")
-		out.WriteString(fmt.Sprintf("%d min", q.SecondaryMinutes))
-		if q.SecondaryUsedPct != nil {
-			out.WriteString(fmt.Sprintf(" used %g%%", *q.SecondaryUsedPct))
-		}
-		if !q.SecondaryResetAt.IsZero() {
-			out.WriteString(" reset ")
-			out.WriteString(html.EscapeString(formatTime(q.SecondaryResetAt)))
-		}
-		out.WriteString("</span>")
-	}
-	if q.OtherWindowSummary != "" {
-		out.WriteString("<br><span class=\"muted\">")
-		out.WriteString(html.EscapeString(q.OtherWindowSummary))
-		out.WriteString("</span>")
-	}
-}
-
-func writeMessagesCell(out *bytes.Buffer, item *authState) {
-	wrote := false
-	if item.ParkReason != "" {
-		out.WriteString("<div class=\"warning\"><strong>Parked:</strong> ")
-		out.WriteString(html.EscapeString(item.ParkReason))
-		out.WriteString("</div>")
-		wrote = true
-	} else if item.LastWarning != "" {
-		out.WriteString("<div class=\"warning\">")
-		out.WriteString(html.EscapeString(item.LastWarning))
-		out.WriteString("</div>")
-		wrote = true
-	}
-	if item.LastError != "" {
-		out.WriteString("<div class=\"error\"><strong>Error:</strong> ")
-		out.WriteString(html.EscapeString(item.LastError))
-		if !item.LastErrorAt.IsZero() {
-			out.WriteString(" <span class=\"muted\">(")
-			out.WriteString(html.EscapeString(formatTime(item.LastErrorAt)))
-			out.WriteString(")</span>")
-		}
-		out.WriteString("</div>")
-		wrote = true
-	}
-	if !wrote {
-		out.WriteString("<span class=\"muted\">none</span>")
-	}
 }
 
 func formatTime(t time.Time) string {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
@@ -29,7 +30,7 @@ const (
 	entryProtocolResponses    = "openai-response"
 	exitProtocolResponses     = "openai-response"
 	fiveHourWindowMinutes     = 300
-	fiveHourWindowDuration    = 5 * 60 * 60
+	fiveHourWindowDuration    = 5 * time.Hour
 	maxWarmupErrorMessageSize = 512
 )
 
@@ -153,8 +154,8 @@ func configFields() []pluginapi.ConfigField {
 		{Name: "max_output_tokens", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultMaxOutputTokens, Description: "Output token cap for the warmup request. Codex accepts a minimum of 16."},
 		{Name: "fire_delay_seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultFireDelaySeconds, Description: "Delay added after the reported reset time before firing the next warmup."},
 		{Name: "reconcile_seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultReconcileSeconds, Description: "How often to refresh the Codex auth list while idle."},
-		{Name: "retry_base_seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultRetryBaseSeconds, Description: "Initial retry delay after a failed warmup request."},
-		{Name: "retry_max_seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultRetryMaxSeconds, Description: "Maximum exponential retry delay after repeated failures."},
+		{Name: "retry_base_seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultRetryBaseSeconds, Description: "Initial retry delay after a failed warmup request (1–86400)."},
+		{Name: "retry_max_seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultRetryMaxSeconds, Description: "Maximum exponential retry delay after repeated failures (retry_base_seconds–604800)."},
 		{Name: "lease_seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultLeaseSeconds, Description: "Persisted in-flight lease protecting against duplicate warmups across a crash or restart."},
 		{Name: "startup_delay_milliseconds", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultStartupDelayMs, Description: "Delay before the first auth reconciliation after plugin startup."},
 	}

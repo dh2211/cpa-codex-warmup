@@ -8,13 +8,13 @@ The plugin targets a specific auth ID rather than relying on round-robin selecti
 
 - Discovers Codex auths through `host.auth.list`. An auth is eligible when its provider/type matches `codex`, it is not disabled, and its status is not `disabled`. `unavailable` and error statuses remain eligible so a reset-time probe can run.
 - Sends one warmup using `host.model.execute` with `AuthID` pinned and `ForcedProvider: "codex"`, using the Responses protocol (`openai-response` entry and exit), the configured model/prompt, and `max_output_tokens`.
-- On a 2xx response, reads Codex quota headers (`X-Codex-*`). A valid 300-minute account window schedules the next run at `max(reset_at, now + reset_after_seconds) + fire_delay_seconds`. The plugin recognizes a 5-hour window in either primary or secondary quota headers.
+- On a 2xx response, reads Codex quota headers (`X-Codex-*`). A valid 300-minute account window schedules the next run at `max(reset_at, now + reset_after_seconds) + fire_delay_seconds`; if that candidate is not after the response time, the plugin waits one full 5-hour window before adding `fire_delay_seconds`. The plugin recognizes a 5-hour window in either primary or secondary quota headers.
 - Parks the auth (no automatic retries or polling) when:
-  - a model-scoped active limit is present (`model_scoped_limit`), such as `X-Codex-Active-Limit` naming a model family (for example `codex_bengalfox`);
+  - a model-scoped active limit is present (`model_scoped_limit`), such as an `X-Codex-Active-Limit` other than the shared `premium` account limit (for example `codex_bengalfox`);
   - quota headers are absent (`quota_headers_missing`);
   - quota headers exist but no valid 300-minute account window is available (`no_five_hour_window`).
 - Failed host calls or non-2xx upstream responses use exponential retry backoff between `retry_base_seconds` and `retry_max_seconds`. Parking is cleared by a successful shared-quota probe or by a manual trigger.
-- Persists per-auth history, quota state, `NextRunAt`, parking state, and in-flight leases in a JSON state file using atomic writes. A per-auth lease protects against duplicate warmups across a crash or restart. Changing the probe request shape (model, prompt, protocols, or max output tokens) clears the stored schedule and triggers a fresh probe while preserving history.
+- Persists per-auth history, quota state, `NextRunAt`, parking state, and in-flight leases in a JSON state file using atomic writes. A per-auth lease protects against duplicate warmups across a crash or restart. Changing the probe request shape (model, prompt, protocols, or max output tokens) clears the stored schedule and triggers a fresh probe while preserving history. State-write failures are surfaced as `last_state_error`; failed warmup outcome writes are retried with retry backoff instead of waiting out the persisted lease.
 - Manual runs clear parking and future scheduling for the selected auth(s), but never bypass an active in-memory request or an active persisted lease.
 
 ## Build
@@ -76,8 +76,8 @@ The `model` must be available for the host's Codex auths and should use the shar
 | `max_output_tokens` | `16` | Output token cap (16–4096). Changing it triggers a fresh probe. |
 | `fire_delay_seconds` | `2` | Delay after the reset time before firing the next warmup (0–300). |
 | `reconcile_seconds` | `30` | How often to refresh the host auth list while idle (1–3600). |
-| `retry_base_seconds` | `60` | Initial failure backoff (≥1). |
-| `retry_max_seconds` | `1800` | Maximum failure backoff (must be ≥ `retry_base_seconds`). |
+| `retry_base_seconds` | `60` | Initial failure backoff (1–86400). |
+| `retry_max_seconds` | `1800` | Maximum failure backoff (must be ≥ `retry_base_seconds`, at most 604800). |
 | `lease_seconds` | `300` | In-flight lease persisted in the state file (10–86400). |
 | `startup_delay_milliseconds` | `1500` | Quiet delay before the first auth reconciliation after startup (0–60000). |
 
@@ -85,13 +85,13 @@ Host-owned keys such as `enabled` and `priority` are handled by CLIProxyAPI and 
 
 ## Management and dashboard
 
-Mutations use the authenticated management API under `/v0/management/`. The resource dashboard is read-only.
+Mutations use the authenticated management API under `/v0/management/`. The resource dashboard is read-only; because host resource routes are not management-authenticated, it shows only aggregate counters and anonymized per-auth state badges. Use the authenticated status route for per-auth identities, schedules, quota, and error details.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/v0/management/codex-warmup/status` | JSON status: config, summary counters, and per-auth schedule/history/quota/parking state. |
 | `POST` | `/v0/management/codex-warmup/run` | Manually probe one eligible auth via `{"auth_id":"..."}` body or `?auth_id=...`, or all eligible auths when omitted. Returns `202` with `accepted_auth_ids` and `skipped` entries. |
-| `GET` | `/v0/resource/plugins/codex-warmup/status` | Read-only HTML dashboard listing per-auth state. |
+| `GET` | `/v0/resource/plugins/codex-warmup/status` | Redacted read-only HTML dashboard with aggregate counters and anonymized per-auth state badges. |
 
 Management routes use CLIProxyAPI's existing management authentication (`Authorization: Bearer <management-secret>` or `X-Management-Key: <management-secret>`). Manual trigger errors: `404` unknown auth, `409` auth not eligible / in flight / actively leased, `503` runtime not initialized or stopped.
 

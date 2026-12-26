@@ -222,10 +222,10 @@ func cliproxyPluginFree(ptr unsafe.Pointer, length C.size_t) {
 
 //export cliproxyPluginShutdown
 func cliproxyPluginShutdown() {
+	runtimeSingleton.shutdown()
 	legacyHostMu.Lock()
 	legacyHostPtr = nil
 	legacyHostMu.Unlock()
-	runtimeSingleton.shutdown()
 }
 
 func legacyErrorEnvelope(code, message string) []byte {

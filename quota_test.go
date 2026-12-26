@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func headerFromPairs(pairs ...string) http.Header {
@@ -189,7 +190,7 @@ func TestNextRunFromWindowEdgeCases(t *testing.T) {
 	if !ok {
 		t.Fatal("past reset ok = false")
 	}
-	want := now.Add(fiveHourWindowDuration + 2*time.Second)
+	want := now.Add(5*time.Hour + 2*time.Second)
 	if !next.Equal(want) {
 		t.Fatalf("past reset next = %s, want %s", next, want)
 	}
@@ -239,6 +240,119 @@ func TestModelScopedParkReasonMentionsFamily(t *testing.T) {
 	reason := modelScopedParkReason(quotaParseResult{ActiveLimit: "codex_bengalfox", ModelScopedLimit: "bengalfox"})
 	if !strings.Contains(reason, "codex_bengalfox") || !strings.Contains(reason, "bengalfox") {
 		t.Fatalf("reason = %q", reason)
+	}
+}
+
+func TestParseCodexQuotaHeadersModelScopedWithoutNamedHeaders(t *testing.T) {
+	headers := headerFromPairs(
+		"X-Codex-Active-Limit", "codex_bengalfox",
+		"X-Codex-Plan-Type", "pro",
+		"X-Codex-Primary-Used-Percent", "2",
+		"X-Codex-Primary-Window-Minutes", "300",
+		"X-Codex-Primary-Reset-At", "1782951970",
+	)
+	result := parseCodexQuotaHeaders(headers)
+	if !result.ModelScoped || result.ModelScopedLimit != "" {
+		t.Fatalf("ModelScoped=%v limit=%q, want model-scoped without family", result.ModelScoped, result.ModelScopedLimit)
+	}
+	if result.AccountFiveHour != nil {
+		t.Fatalf("AccountFiveHour = %+v, want nil for model-scoped active limit", result.AccountFiveHour)
+	}
+}
+
+func TestParseCodexQuotaHeadersModelScopedWithIncompleteNamedFamily(t *testing.T) {
+	headers := headerFromPairs(
+		"X-Codex-Active-Limit", "codex_bengalfox",
+		"X-Codex-Primary-Window-Minutes", "300",
+		"X-Codex-Primary-Reset-At", "1782951970",
+		"X-Codex-Bengalfox-Primary-Used-Percent", "2",
+	)
+	result := parseCodexQuotaHeaders(headers)
+	if !result.ModelScoped || result.ModelScopedLimit != "bengalfox" {
+		t.Fatalf("ModelScoped=%v limit=%q, want model-scoped with observed family", result.ModelScoped, result.ModelScopedLimit)
+	}
+	if result.AccountFiveHour != nil {
+		t.Fatalf("AccountFiveHour = %+v, want nil for model-scoped active limit", result.AccountFiveHour)
+	}
+}
+
+func TestParseCodexQuotaHeadersMetadataOnlyCountsAsQuotaHeaders(t *testing.T) {
+	result := parseCodexQuotaHeaders(headerFromPairs(
+		"X-Codex-Active-Limit", "premium",
+		"X-Codex-Plan-Type", "pro",
+	))
+	if !result.HasQuotaHeaders {
+		t.Fatal("HasQuotaHeaders = false, want true for metadata-only quota headers")
+	}
+	if result.AccountFiveHour != nil {
+		t.Fatalf("AccountFiveHour = %+v, want nil", result.AccountFiveHour)
+	}
+}
+
+func TestParseCodexQuotaHeadersBoundsResetTiming(t *testing.T) {
+	cases := []struct {
+		name    string
+		headers http.Header
+	}{
+		{
+			name: "reset after overflow",
+			headers: headerFromPairs(
+				"X-Codex-Primary-Window-Minutes", "300",
+				"X-Codex-Primary-Reset-After-Seconds", "18446744074",
+			),
+		},
+		{
+			name: "reset at year over 9999",
+			headers: headerFromPairs(
+				"X-Codex-Primary-Window-Minutes", "300",
+				"X-Codex-Primary-Reset-At", "253402300800",
+			),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := parseCodexQuotaHeaders(tc.headers)
+			if result.AccountFiveHour != nil {
+				t.Fatalf("AccountFiveHour = %+v, want nil for out-of-range reset", result.AccountFiveHour)
+			}
+		})
+	}
+	now := time.Unix(1_700_000_000, 0).UTC()
+	window := quotaWindow{
+		Source:            "primary",
+		WindowMinutes:     300,
+		ResetAfterSeconds: maxQuotaResetAfterSeconds + 1,
+	}
+	if next, ok := nextRunFromWindow(now, window, 0); ok {
+		t.Fatalf("nextRunFromWindow() = %s, true; want false for oversized reset-after", next)
+	}
+	maxWindow := quotaWindow{
+		Source:        "primary",
+		WindowMinutes: 300,
+		ResetAtUnix:   maxQuotaResetAtUnix,
+	}
+	if next, ok := nextRunFromWindow(now, maxWindow, 10*time.Minute); ok {
+		t.Fatalf("nextRunFromWindow() = %s, true; want false when fire delay crosses year 9999", next)
+	}
+}
+
+func TestTruncateMessagePreservesUTF8(t *testing.T) {
+	raw := strings.Repeat("é", 300)
+	got := truncateMessage(raw, 512)
+	if len(got) > 512 {
+		t.Fatalf("len(truncateMessage) = %d, want <= 512", len(got))
+	}
+	if !utf8.ValidString(got) || !strings.HasSuffix(got, "...") {
+		t.Fatalf("truncateMessage produced invalid/truncated UTF-8: %q", got)
+	}
+	for limit := 1; limit <= 7; limit++ {
+		short := truncateMessage("ééééé", limit)
+		if !utf8.ValidString(short) || len(short) > limit {
+			t.Fatalf("truncateMessage(limit=%d) = %q (len %d), want valid <= limit", limit, short, len(short))
+		}
+		if limit > 3 && !strings.HasSuffix(short, "...") {
+			t.Fatalf("truncateMessage(limit=%d) = %q, want ellipsis suffix", limit, short)
+		}
 	}
 }
 

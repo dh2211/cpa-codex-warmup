@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -217,14 +218,16 @@ func TestReconcileFiltersEligibleCodexAuths(t *testing.T) {
 	if e := snap.Auths["E"]; e == nil || !e.Present || !e.Eligible || !e.Unavailable {
 		t.Fatalf("auth E = %+v, want eligible unavailable", e)
 	}
-	for _, id := range []string{"B", "C", "D", "name:no-id.json"} {
+	for _, id := range []string{"B", "D"} {
 		item := snap.Auths[id]
 		if item == nil || item.Eligible {
-			t.Fatalf("auth %s = %+v, want ineligible", id, item)
+			t.Fatalf("disabled codex auth %s = %+v, want tracked ineligible", id, item)
 		}
 	}
-	if _, ok := snap.Auths[""]; ok {
-		t.Fatal("empty auth key stored")
+	for _, id := range []string{"C", "name:no-id.json", ""} {
+		if item := snap.Auths[id]; item != nil {
+			t.Fatalf("auth %s = %+v, want not tracked", id, item)
+		}
 	}
 
 	transport.mu.Lock()
@@ -681,11 +684,14 @@ func TestTriggerSpecificAndAllRespectsInFlightAndLease(t *testing.T) {
 	clock := &fakeClock{t: now}
 	cfg := testConfigFor(t)
 	transport := &fakeTransport{}
+	disabledCodex := codexAuth("D")
+	disabledCodex.Disabled = true
 	transport.setAuths(
 		codexAuth("A"),
 		codexAuth("B"),
 		codexAuth("G"),
 		pluginapi.HostAuthFileEntry{ID: "C", Provider: "openai", Type: "openai", Status: "active"},
+		disabledCodex,
 	)
 	svc, store := newTestService(t, cfg, transport, clock)
 	if err := svc.reconcile(now); err != nil {
@@ -738,8 +744,11 @@ func TestTriggerSpecificAndAllRespectsInFlightAndLease(t *testing.T) {
 	if _, err := svc.Trigger("missing", now); err != errAuthNotFound {
 		t.Fatalf("Trigger(missing) = %v, want errAuthNotFound", err)
 	}
-	if _, err := svc.Trigger("C", now); err != errAuthNotEligible {
-		t.Fatalf("Trigger(C) = %v, want errAuthNotEligible", err)
+	if _, err := svc.Trigger("C", now); err != errAuthNotFound {
+		t.Fatalf("Trigger(C) = %v, want errAuthNotFound for untracked non-codex auth", err)
+	}
+	if _, err := svc.Trigger("D", now); err != errAuthNotEligible {
+		t.Fatalf("Trigger(D) = %v, want errAuthNotEligible for disabled codex auth", err)
 	}
 	svc.stop()
 	if _, err := svc.Trigger("G", now); err != errServiceStopped {
@@ -861,6 +870,334 @@ func TestSchedulerLoopFiresOnceAndStops(t *testing.T) {
 	case <-stopped:
 	case <-time.After(2 * time.Second):
 		t.Fatal("stop did not return")
+	}
+}
+
+func nestedStateConfig(t *testing.T) Config {
+	t.Helper()
+	cfg := defaultConfig()
+	cfg.StateFile = filepath.Join(t.TempDir(), "state-dir", "state.json")
+	cfg.QuietStartupDelay = 0
+	return cfg
+}
+
+func breakStateStorePath(t *testing.T, path string) {
+	t.Helper()
+	parent := filepath.Dir(path)
+	if err := os.RemoveAll(parent); err != nil {
+		t.Fatalf("remove state dir: %v", err)
+	}
+	if err := os.WriteFile(parent, []byte("blocker"), 0o600); err != nil {
+		t.Fatalf("replace state dir with file: %v", err)
+	}
+}
+
+func restoreStateStorePath(t *testing.T, path string) {
+	t.Helper()
+	parent := filepath.Dir(path)
+	if err := os.Remove(parent); err != nil {
+		t.Fatalf("remove state path blocker: %v", err)
+	}
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatalf("restore state dir: %v", err)
+	}
+}
+
+func TestDispatchDueRecordsPersistenceFailure(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{t: now}
+	cfg := nestedStateConfig(t)
+	transport := &fakeTransport{}
+	transport.setAuths(codexAuth("A"))
+	svc, store := newTestService(t, cfg, transport, clock)
+	if err := svc.reconcile(now); err != nil {
+		t.Fatal(err)
+	}
+	breakStateStorePath(t, cfg.StateFile)
+	if err := svc.dispatchDue(now); err == nil {
+		t.Fatal("dispatchDue() error = nil, want persistence failure")
+	}
+	if status := svc.status(); status.LastStateError == "" {
+		t.Fatal("LastStateError is empty after claim persistence failure")
+	}
+	if transport.callCount() != 0 {
+		t.Fatalf("callCount = %d, want 0 after failed claim", transport.callCount())
+	}
+	if lease := store.Snapshot().Auths["A"].LeaseUntil; !lease.IsZero() {
+		t.Fatalf("LeaseUntil = %s, want rolled back zero", lease)
+	}
+	if err := svc.reconcile(now.Add(time.Minute)); err != nil {
+		t.Fatalf("reconcile without state changes error = %v", err)
+	}
+	if status := svc.status(); status.LastStateError == "" {
+		t.Fatal("LastStateError cleared by reconcile that persisted nothing")
+	}
+	restoreStateStorePath(t, cfg.StateFile)
+	transport.setAuths(codexAuth("A"), codexAuth("B"))
+	if err := svc.reconcile(now.Add(2 * time.Minute)); err != nil {
+		t.Fatalf("reconcile after recovery error = %v", err)
+	}
+	if status := svc.status(); status.LastStateError != "" {
+		t.Fatalf("LastStateError = %q after committed state write, want empty", status.LastStateError)
+	}
+}
+
+func TestReconcileTracksCodexAuthByTypeAndPreservesHistoryWhenRemoved(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{t: now}
+	cfg := testConfigFor(t)
+	transport := &fakeTransport{}
+	transport.setAuths(pluginapi.HostAuthFileEntry{
+		ID:       "F",
+		Provider: "openai",
+		Type:     "codex",
+		Status:   "active",
+	})
+	svc, store := newTestService(t, cfg, transport, clock)
+	if err := svc.reconcile(now); err != nil {
+		t.Fatal(err)
+	}
+	item := store.Snapshot().Auths["F"]
+	if item == nil || !item.Eligible || item.Provider != "codex" {
+		t.Fatalf("tracked codex-by-type auth = %+v, want eligible with normalized codex provider", item)
+	}
+	transport.setAuths()
+	if err := svc.reconcile(now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	item = store.Snapshot().Auths["F"]
+	if item == nil || item.Present || item.Eligible {
+		t.Fatalf("removed codex-by-type auth = %+v, want retained history marked not present", item)
+	}
+}
+
+func TestExecutePersistenceFailureRecorded(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{t: now}
+	cfg := nestedStateConfig(t)
+	transport := &fakeTransport{}
+	transport.setAuths(codexAuth("A"))
+	broke := false
+	transport.setRespond(func(pluginapi.HostModelExecutionRequest) (pluginapi.HostModelExecutionResponse, error) {
+		if !broke {
+			breakStateStorePath(t, cfg.StateFile)
+			broke = true
+		}
+		return normalWarmupResponse(now, 12), nil
+	})
+	svc, store := newTestService(t, cfg, transport, clock)
+	if err := svc.reconcile(now); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.runOnce("A", "schedule", now); err != nil {
+		t.Fatalf("runOnce() error = %v", err)
+	}
+	if status := svc.status(); status.LastStateError == "" {
+		t.Fatal("LastStateError is empty after result persistence failure")
+	}
+	item := store.Snapshot().Auths["A"]
+	if !item.LastSuccessAt.IsZero() || item.LeaseUntil.IsZero() {
+		t.Fatalf("state after failed result save = %+v, want rolled-back success with lease retained", item)
+	}
+	restoreStateStorePath(t, cfg.StateFile)
+	if err := svc.retryPendingState(); err != nil {
+		t.Fatalf("retryPendingState() error = %v", err)
+	}
+	if status := svc.status(); status.LastStateError != "" {
+		t.Fatalf("LastStateError = %q after pending result persisted, want empty", status.LastStateError)
+	}
+	item = store.Snapshot().Auths["A"]
+	if !item.LastSuccessAt.Equal(now) || !item.LeaseUntil.IsZero() || item.NextRunAt.IsZero() {
+		t.Fatalf("state after pending result retry = %+v, want applied success without lease", item)
+	}
+	if transport.callCount() != 1 {
+		t.Fatalf("callCount = %d, want 1; pending retry must not re-run warmup", transport.callCount())
+	}
+}
+
+func TestFailurePersistenceErrorRecorded(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{t: now}
+	cfg := nestedStateConfig(t)
+	transport := &fakeTransport{}
+	transport.setAuths(codexAuth("A"))
+	broke := false
+	transport.setRespond(func(pluginapi.HostModelExecutionRequest) (pluginapi.HostModelExecutionResponse, error) {
+		if !broke {
+			breakStateStorePath(t, cfg.StateFile)
+			broke = true
+		}
+		return pluginapi.HostModelExecutionResponse{}, pluginabi.NewError("host_call_failed", "upstream boom", 500)
+	})
+	svc, store := newTestService(t, cfg, transport, clock)
+	if err := svc.reconcile(now); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.runOnce("A", "schedule", now); err != nil {
+		t.Fatalf("runOnce() error = %v", err)
+	}
+	if status := svc.status(); status.LastStateError == "" {
+		t.Fatal("LastStateError is empty after failure persistence error")
+	}
+	item := store.Snapshot().Auths["A"]
+	if item.ConsecutiveFailures != 0 || item.LastError != "" {
+		t.Fatalf("state after failed failure-save = %+v, want rolled back failure state", item)
+	}
+	restoreStateStorePath(t, cfg.StateFile)
+	if err := svc.retryPendingState(); err != nil {
+		t.Fatalf("retryPendingState() error = %v", err)
+	}
+	if status := svc.status(); status.LastStateError != "" {
+		t.Fatalf("LastStateError = %q after pending failure persisted, want empty", status.LastStateError)
+	}
+	item = store.Snapshot().Auths["A"]
+	if item.ConsecutiveFailures != 1 || item.LastError == "" || !item.LeaseUntil.IsZero() {
+		t.Fatalf("state after pending failure retry = %+v, want applied failure without lease", item)
+	}
+	if transport.callCount() != 1 {
+		t.Fatalf("callCount = %d, want 1; pending retry must not re-run warmup", transport.callCount())
+	}
+}
+
+func TestStoppingDuringExecuteRecordsInterruptionNotFailure(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{t: now}
+	cfg := testConfigFor(t)
+	transport := &fakeTransport{}
+	transport.setAuths(codexAuth("A"))
+	svc, store := newTestService(t, cfg, transport, clock)
+	if err := svc.reconcile(now); err != nil {
+		t.Fatal(err)
+	}
+	transport.setRespond(func(pluginapi.HostModelExecutionRequest) (pluginapi.HostModelExecutionResponse, error) {
+		svc.beginStop()
+		return pluginapi.HostModelExecutionResponse{}, pluginabi.NewError("host_unavailable", "host API is unavailable")
+	})
+	if err := svc.runOnce("A", "schedule", now); err != nil {
+		t.Fatalf("runOnce() error = %v", err)
+	}
+	item := store.Snapshot().Auths["A"]
+	if !item.LeaseUntil.IsZero() || item.ConsecutiveFailures != 0 || item.LastError != "" {
+		t.Fatalf("interrupted warmup state = %+v, want cleared lease without failure/backoff", item)
+	}
+	if !item.NextRunAt.Equal(now) {
+		t.Fatalf("NextRunAt = %s, want original due time %s", item.NextRunAt, now)
+	}
+}
+
+func TestStoppingDuringExecuteNon2xxRecordsInterruption(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{t: now}
+	cfg := testConfigFor(t)
+	transport := &fakeTransport{}
+	transport.setAuths(codexAuth("A"))
+	svc, store := newTestService(t, cfg, transport, clock)
+	if err := svc.reconcile(now); err != nil {
+		t.Fatal(err)
+	}
+	transport.setRespond(func(pluginapi.HostModelExecutionRequest) (pluginapi.HostModelExecutionResponse, error) {
+		svc.beginStop()
+		return pluginapi.HostModelExecutionResponse{StatusCode: http.StatusServiceUnavailable}, nil
+	})
+	if err := svc.runOnce("A", "schedule", now); err != nil {
+		t.Fatalf("runOnce() error = %v", err)
+	}
+	item := store.Snapshot().Auths["A"]
+	if !item.LeaseUntil.IsZero() || item.ConsecutiveFailures != 0 || item.LastError != "" {
+		t.Fatalf("interrupted non-2xx state = %+v, want cleared lease without failure/backoff", item)
+	}
+	if !item.NextRunAt.Equal(now) {
+		t.Fatalf("NextRunAt = %s, want original due time %s", item.NextRunAt, now)
+	}
+}
+
+func TestZeroStatusCodeUsesFailureBackoff(t *testing.T) {
+	for _, statusCode := range []int{0, http.StatusFound} {
+		t.Run(strconv.Itoa(statusCode), func(t *testing.T) {
+			now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+			clock := &fakeClock{t: now}
+			cfg := testConfigFor(t)
+			transport := &fakeTransport{}
+			transport.setAuths(codexAuth("A"))
+			resp := normalWarmupResponse(now, 12)
+			resp.StatusCode = statusCode
+			transport.setRespond(func(pluginapi.HostModelExecutionRequest) (pluginapi.HostModelExecutionResponse, error) {
+				return resp, nil
+			})
+			svc, store := newTestService(t, cfg, transport, clock)
+			if err := svc.reconcile(now); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.runOnce("A", "schedule", now); err != nil {
+				t.Fatalf("runOnce() error = %v", err)
+			}
+			item := store.Snapshot().Auths["A"]
+			if item.ConsecutiveFailures != 1 || item.LastStatusCode != statusCode {
+				t.Fatalf("attempt state = %+v, want failure with status %d", item, statusCode)
+			}
+			if item.Parked || !item.NextRunAt.Equal(now.Add(time.Duration(cfg.RetryBaseSeconds)*time.Second)) {
+				t.Fatalf("scheduling state = %+v, want retry backoff", item)
+			}
+		})
+	}
+}
+
+func TestMetadataOnlyQuotaHeadersParkAsNoFiveHourWindow(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{t: now}
+	cfg := testConfigFor(t)
+	transport := &fakeTransport{}
+	transport.setAuths(codexAuth("A"))
+	transport.setRespond(func(pluginapi.HostModelExecutionRequest) (pluginapi.HostModelExecutionResponse, error) {
+		return pluginapi.HostModelExecutionResponse{
+			StatusCode: http.StatusOK,
+			Headers: http.Header{
+				"X-Codex-Active-Limit": {"premium"},
+				"X-Codex-Plan-Type":    {"pro"},
+			},
+		}, nil
+	})
+	svc, store := newTestService(t, cfg, transport, clock)
+	if err := svc.reconcile(now); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.runOnce("A", "schedule", now); err != nil {
+		t.Fatalf("runOnce() error = %v", err)
+	}
+	item := store.Snapshot().Auths["A"]
+	if !item.Parked || item.ParkCode != "no_five_hour_window" {
+		t.Fatalf("park state = %+v, want no_five_hour_window for metadata-only headers", item)
+	}
+}
+
+func TestModelScopedLimitWithoutNamedHeadersParks(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{t: now}
+	cfg := testConfigFor(t)
+	transport := &fakeTransport{}
+	transport.setAuths(codexAuth("A"))
+	resetAt := strconv.FormatInt(now.Add(time.Hour).Unix(), 10)
+	transport.setRespond(func(pluginapi.HostModelExecutionRequest) (pluginapi.HostModelExecutionResponse, error) {
+		return pluginapi.HostModelExecutionResponse{
+			StatusCode: http.StatusOK,
+			Headers: http.Header{
+				"X-Codex-Active-Limit":           {"codex_bengalfox"},
+				"X-Codex-Plan-Type":              {"pro"},
+				"X-Codex-Primary-Window-Minutes": {"300"},
+				"X-Codex-Primary-Reset-At":       {resetAt},
+			},
+		}, nil
+	})
+	svc, store := newTestService(t, cfg, transport, clock)
+	if err := svc.reconcile(now); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.runOnce("A", "schedule", now); err != nil {
+		t.Fatalf("runOnce() error = %v", err)
+	}
+	item := store.Snapshot().Auths["A"]
+	if !item.Parked || item.ParkCode != "model_scoped_limit" || !item.NextRunAt.IsZero() {
+		t.Fatalf("park state = %+v, want model_scoped_limit with no schedule", item)
 	}
 }
 
